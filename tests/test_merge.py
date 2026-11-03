@@ -62,3 +62,30 @@ def test_marked_does_not_change_fingerprint():
     b = secret("a.rb:1")
     b.marked = ppc.mark_match(LINE, ppc.SECRET_PATTERN, extend=True)
     assert ppc.finding_fingerprint(a) == ppc.finding_fingerprint(b)
+
+
+def _git_repo(d: str) -> Path:
+    import subprocess
+
+    subprocess.run(["git", "init", "-q", d], check=True)
+    return Path(d)
+
+
+def test_skip_reason_flag_env_and_git_config():
+    with tempfile.TemporaryDirectory() as d:
+        repo = _git_repo(d)
+        assert ppc.skip_reason(repo, False, {}) is None
+        assert ppc.skip_reason(repo, True, {}) == "--skip"
+        assert ppc.skip_reason(repo, False, {"PRE_PUSH_CHECK_SKIP": "1"})
+        assert ppc.skip_reason(repo, False, {"PRE_PUSH_CHECK_SKIP": "0"}) is None
+        import subprocess
+
+        subprocess.run(["git", "-C", d, "config", "pre-push-check.skip", "true"], check=True)
+        assert ppc.skip_reason(repo, False, {})
+
+
+def test_main_skips_without_writing_ignore_file():
+    with tempfile.TemporaryDirectory() as d:
+        repo = _git_repo(d)
+        assert ppc.main(["--repo", str(repo), "--skip"]) == 0
+        assert not (repo / ppc.IGNORE_FILE_NAME).exists()

@@ -1481,7 +1481,24 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run a push preflight check for one Git repository.")
     parser.add_argument("--repo", type=Path, default=Path.cwd(), help="repository path; defaults to current directory")
     parser.add_argument("--install-global-hook", action="store_true", help="install this tool as the global pre-push hook")
+    parser.add_argument("--skip", action="store_true", help="skip all checks for this run (exit 0)")
     return parser.parse_args(argv)
+
+
+TRUTHY = {"1", "true", "yes", "on"}
+
+
+def skip_reason(repo: Path, flag: bool, env: dict[str, str] | None = None) -> str | None:
+    """Return why checks should be skipped (e.g. a fork of someone else's code), or None."""
+    env = os.environ if env is None else env
+    if flag:
+        return "--skip"
+    if env.get("PRE_PUSH_CHECK_SKIP", "").strip().lower() in TRUTHY:
+        return "PRE_PUSH_CHECK_SKIP"
+    proc = git(repo, ["config", "--type=bool", "--get", "pre-push-check.skip"])
+    if proc.returncode == 0 and proc.stdout.strip() == "true":
+        return "git config pre-push-check.skip"
+    return None
 
 
 def main(argv: list[str]) -> int:
@@ -1491,6 +1508,10 @@ def main(argv: list[str]) -> int:
         return install_global_hook()
 
     repo = repo_root(args.repo.resolve())
+    reason = skip_reason(repo, args.skip)
+    if reason:
+        print(f"pre-push-check: skipped for {repo} ({reason})", file=sys.stderr)
+        return 0
     print_progress(f"started checks for {repo}")
     report = make_report(repo)
     report.findings = merge_findings(report.findings)

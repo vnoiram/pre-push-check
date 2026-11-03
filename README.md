@@ -130,6 +130,19 @@ check and put the useful details in the `Checks:` output instead of creating per
 The file is local-only (gitignored) — it records this machine's judgment calls, not a
 team-wide policy.
 
+## Skipping Checks (forks / third-party repositories)
+
+For repositories you only fork or mirror, where your own lint and secret rules do not apply, skip
+all checks. Nothing is run and `.pre-push-check-ignore.md` is not created; the hook exits `0`.
+
+```sh
+git config pre-push-check.skip true   # permanent, per repository (recommended for forks)
+PRE_PUSH_CHECK_SKIP=1 git push        # one-off
+./pre-push-check --skip               # one-off, direct invocation
+```
+
+Re-enable with `git config --unset pre-push-check.skip`. `git push --no-verify` also bypasses the hook.
+
 ## Requirements
 
 Required:
