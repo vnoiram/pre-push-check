@@ -39,11 +39,10 @@ IGNORE_ROW_PATTERN = re.compile(
     r"^\|\s*\[([ xX])\]\s*\|\s*([0-9a-f]{12})\s*\|\s*([^|]*)\|\s*([^|]*)\|\s*([^|]*)\|\s*([^|]*)\|\s*(.*?)\s*\|\s*$"
 )
 # Kinds with no specific location/content to anchor a fingerprint to (a plain yes/no repo-state
-# check, not "these files/this file are the reason"). "command" in particular only carries
-# "<label> failed with exit code N", not which assertion or file actually failed, so a checked-off
-# row would silently swallow a different, unrelated future failure of the same command. These are
-# always reported fresh and never enter the ignore table.
-NON_SUPPRESSIBLE_KINDS = {"upstream", "remote", "command"}
+# check, or a tool crash with no diagnostics). These are always reported fresh and never enter the
+# ignore table. Failed quality commands are NOT in this set: their output is split into one
+# finding per diagnostic (see command_failure_findings) so each can be checked off individually.
+NON_SUPPRESSIBLE_KINDS = {"upstream", "remote", "gitleaks-error"}
 
 SECRET_PATTERN = re.compile(
     r"(AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|"
@@ -764,15 +763,73 @@ def add_command_check(report: Report, label: str, command: list[str], cwd: Path,
     if len(detail) > 1000:
         detail = f"{detail[:1000]}\n... truncated ..."
     report.checks.append(CheckRun(label, "failed", detail, elapsed))
-    report.findings.append(
+    report.findings.extend(
+        command_failure_findings(label, command, proc.stdout, proc.returncode, cwd, "Blocker" if blocker else "Warning")
+    )
+
+
+DIAGNOSTIC_PATTERN = re.compile(r"^(?P<file>[^\s:][^:]*?):(?P<line>\d+)(?::\d+)?:\s*(?P<msg>\S.*)$")
+REFORMAT_PATTERN = re.compile(r"^Would reformat: (?P<file>.+)$")
+PYTEST_FAILURE_PATTERN = re.compile(r"^(?:FAILED|ERROR) (?P<node>\S+)(?: - (?P<msg>.*))?$")
+TIMING_PATTERN = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|s|seconds?)\b")
+ANSI_PATTERN = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def command_kind(command: list[str]) -> str:
+    kind = Path(command[0]).name.lower()
+    if len(command) > 1 and command[1] in {"format", "fmt"}:
+        kind += "-format"
+    return kind
+
+
+def source_line(repo: Path, file_name: str, line_no: int) -> str:
+    try:
+        lines = (repo / file_name).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    return lines[line_no - 1].strip() if 0 < line_no <= len(lines) else ""
+
+
+def command_failure_findings(
+    label: str, command: list[str], output: str, returncode: int, repo: Path, severity: str
+) -> list[Finding]:
+    """Split a failed command's output into one suppressible finding per diagnostic.
+
+    Recognises `file:line[:col]: message` (ruff concise, shellcheck gcc, gcc/clang, eslint
+    unix, mypy, ...), `Would reformat: file` and pytest `FAILED node - reason`. The matched
+    source line is the fingerprint content, so line shifts keep a checked-off row checked.
+    Output with no recognisable diagnostics falls back to one finding keyed on its error lines.
+    """
+    kind = command_kind(command)
+    recommendation = f"Fix it, or mark it `[x]` in {IGNORE_FILE_NAME} if it is an accepted false positive."
+    findings: list[Finding] = []
+    for raw in ANSI_PATTERN.sub("", output).splitlines():
+        line = raw.strip()
+        if match := REFORMAT_PATTERN.match(line):
+            findings.append(Finding(severity, kind, match["file"], f"{kind}: file would be reformatted.", recommendation))
+        elif match := PYTEST_FAILURE_PATTERN.match(line):
+            findings.append(Finding(severity, kind, match["node"].split("::")[0], f"{kind}: {match['node']} {match['msg'] or ''}".strip(), recommendation))
+        elif match := DIAGNOSTIC_PATTERN.match(line):
+            line_no = int(match["line"])
+            text = source_line(repo, match["file"], line_no)
+            findings.append(
+                Finding(severity, kind, f"{match['file']}:{line_no}", f"{kind}: {match['msg']}", recommendation, text)
+            )
+    if findings:
+        return findings
+    lines = [ANSI_PATTERN.sub("", ln).strip() for ln in output.splitlines() if ln.strip()]
+    errors = [ln for ln in lines if re.search(r"error|fail|warning|panic|fatal", ln, re.I)]
+    detail = " / ".join(TIMING_PATTERN.sub("", ln) for ln in (errors or lines[-3:])[:5])
+    return [
         Finding(
-            "Blocker" if blocker else "Warning",
+            severity,
             "command",
             ".",
-            f"`{label}` failed with exit code {proc.returncode}",
-            "Fix the failing command before pushing.",
+            f"`{label}` failed with exit code {returncode}",
+            "Fix the failing command before pushing, or mark it `[x]` if accepted.",
+            detail,
         )
-    )
+    ]
 
 
 def truncated(text: str, limit: int = 1000) -> str:
@@ -871,7 +928,7 @@ def add_gitleaks_check(report: Report) -> None:
         report.findings.append(
             Finding(
                 "Blocker",
-                "command",
+                "gitleaks-error",
                 ".",
                 f"`{label}` failed with exit code {proc.returncode}",
                 "Inspect the verbose gitleaks output, remove any real secret, and rotate the credential if real.",
@@ -1172,7 +1229,7 @@ def run_python_checks(report: Report) -> None:
         return
     if command_exists("ruff"):
         add_command_check(report, "ruff format --check .", ["ruff", "format", "--check", "."], repo)
-        add_command_check(report, "ruff check .", ["ruff", "check", "."], repo)
+        add_command_check(report, "ruff check .", ["ruff", "check", "--output-format=concise", "."], repo)
     else:
         add_skipped(report, "ruff", "ruff is not installed")
     pytest_command = resolve_pytest_command(repo)
@@ -1413,7 +1470,7 @@ def run_shell_checks(report: Report) -> None:
     else:
         add_skipped(report, "shell syntax", "bash is not installed")
     if command_exists("shellcheck"):
-        add_command_check(report, "shellcheck", ["shellcheck", *shell_files], repo, blocker=False)
+        add_command_check(report, "shellcheck", ["shellcheck", "-f", "gcc", *shell_files], repo, blocker=False)
     else:
         add_skipped(report, "shellcheck", "shellcheck is not installed")
 

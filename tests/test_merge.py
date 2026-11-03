@@ -138,3 +138,30 @@ def test_skip_section_survives_sync_and_cache_write():
         ppc.sync_ignore_file(repo, [])
         assert (repo / ppc.IGNORE_FILE_NAME).exists()
         assert ppc.load_skip_rules(repo) == ["ruff*"]
+
+
+def test_command_output_split_into_suppressible_findings():
+    with tempfile.TemporaryDirectory() as d:
+        repo = Path(d)
+        (repo / "a.py").write_text("x = 1\nimport os\n", encoding="utf-8")
+        out = "a.py:2:8: F401 [*] `os` imported but unused\nFound 1 error.\n"
+        found = ppc.command_failure_findings("ruff check .", ["ruff", "check", "."], out, 1, repo, "Blocker")
+        assert [(f.kind, f.location, f.detail) for f in found] == [("ruff", "a.py:2", "import os")]
+        assert ppc.is_suppressible(found[0])
+        (repo / "a.py").write_text("y = 0\nx = 1\nimport os\n", encoding="utf-8")
+        shifted = ppc.command_failure_findings("ruff check .", ["ruff", "check", "."], out.replace("a.py:2", "a.py:3"), 1, repo, "Blocker")
+        assert ppc.finding_fingerprint(found[0]) == ppc.finding_fingerprint(shifted[0])
+
+
+def test_command_output_formats_and_fallback():
+    repo = Path(".")
+    fmt = ppc.command_failure_findings("ruff format --check .", ["ruff", "format", "--check", "."], "Would reformat: b.py\n", 1, repo, "Blocker")
+    assert (fmt[0].kind, fmt[0].location) == ("ruff-format", "b.py")
+    py = ppc.command_failure_findings("pytest", ["pytest"], "FAILED t/test_a.py::test_x - assert 1 == 2\n1 failed in 0.12s\n", 1, repo, "Blocker")
+    assert py[0].kind == "pytest" and py[0].location == "t/test_a.py"
+    fb1 = ppc.command_failure_findings("make test", ["make", "test"], "boom error\nran in 1.2s\n", 2, repo, "Blocker")
+    fb2 = ppc.command_failure_findings("make test", ["make", "test"], "boom error\nran in 9.9s\n", 2, repo, "Blocker")
+    other = ppc.command_failure_findings("make test", ["make", "test"], "different error\n", 2, repo, "Blocker")
+    assert fb1[0].kind == "command" and ppc.is_suppressible(fb1[0])
+    assert ppc.finding_fingerprint(fb1[0]) == ppc.finding_fingerprint(fb2[0])
+    assert ppc.finding_fingerprint(fb1[0]) != ppc.finding_fingerprint(other[0])

@@ -109,23 +109,26 @@ off only suppresses that exact set; a different dirty file or a different unform
 a new fingerprint and is reported again. `dirty-worktree` is reported as `Note` rather than
 `Warning` since it should stay visible every run rather than invite a one-time dismissal.
 
-A few kinds have no specific content to anchor to — a plain yes/no repo-state check, not "these
-files are the reason" — and are never written to the table, always reported at full severity
-regardless of any past checkbox: `upstream`, `remote`, and `command`. `command` in particular only
-carries `` `<label>` failed with exit code N ``, not which assertion or file actually failed, so a
-checked-off row would silently swallow a different, unrelated future failure of the same command.
+A few kinds have no specific content to anchor to — a plain yes/no repo-state check — and are never
+written to the table, always reported at full severity regardless of any past checkbox: `upstream`,
+`remote`, and `gitleaks-error` (gitleaks crashed without reporting leaks).
+
+Failed quality commands (`ruff`, `shellcheck`, `pytest`, `eslint`, `mypy`, `cargo`, ...) are split into
+one finding per diagnostic, so each can be checked off individually like any other finding. Recognised
+output shapes are `file:line[:col]: message` (ruff concise, shellcheck gcc, gcc/clang, mypy, eslint
+unix, ...), `Would reformat: file`, and pytest `FAILED node - reason`. The kind is the tool name
+(`ruff`, `ruff-format`, `shellcheck`, `pytest`, ...), and the fingerprint uses the diagnostic message
+plus the offending source line, so moving code keeps a checked-off row checked. Output that cannot be
+parsed falls back to a single `command` finding keyed on its error lines (timings stripped), so a
+different future failure of the same command is a new, unchecked finding.
 `gitleaks` detections are an exception to that command shape: when `gitleaks` reports leaks,
 pre-push-check converts each leak into a `secret-history` finding with file, line, rule, and
 fingerprint information, so intentional fixtures such as test JWTs can be checked off just like
 other false positives.
 
-Future checks should follow the same split. If a check detects content that may intentionally stay
-in the repository, such as test credentials, fixture-like debug lines, local-path examples, or
-versioned generated files, emit a concrete `Finding` with stable location and matched content so it
-can be reviewed and suppressed. If a check is an ordinary quality gate whose failure should disappear
-after fixing code, such as formatting, lint, syntax, build, or test failures, keep it as a command
-check and put the useful details in the `Checks:` output instead of creating persistent findings.
-`ruff` is the model for that command-check behavior.
+Future checks should emit a concrete `Finding` with stable location and matched content so it can
+be reviewed and suppressed. Command checks get this automatically through the diagnostic parsing
+above; the raw output is still shown in the `Checks:` section.
 
 The file is local-only (gitignored) — it records this machine's judgment calls, not a
 team-wide policy.
