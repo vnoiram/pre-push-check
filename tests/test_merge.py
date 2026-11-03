@@ -64,6 +64,11 @@ def test_marked_does_not_change_fingerprint():
     assert ppc.finding_fingerprint(a) == ppc.finding_fingerprint(b)
 
 
+def skip_section(repo: Path, body: str) -> None:
+    text = f"# t\n\n{ppc.SKIP_SECTION_HEADING}\n\n```text\n{body}```\n\n## 未確認の指摘\n"
+    (repo / ppc.IGNORE_FILE_NAME).write_text(text, encoding="utf-8")
+
+
 def _git_repo(d: str) -> Path:
     import subprocess
 
@@ -94,7 +99,7 @@ def test_main_skips_without_writing_ignore_file():
 def test_skip_file_rules_and_matching():
     with tempfile.TemporaryDirectory() as d:
         repo = Path(d)
-        (repo / ppc.SKIP_FILE_NAME).write_text("# fork\nRuff*  # lint\n\nshellcheck\nlocal-path\n", encoding="utf-8")
+        skip_section(repo, "# fork\nRuff*  # lint\n\nshellcheck\nlocal-path\n")
         assert ppc.load_skip_rules(repo) == ["ruff*", "shellcheck", "local-path"]
         report = ppc.Report(ppc.Context.__new__(ppc.Context), skip_rules=ppc.load_skip_rules(repo))
         assert report.skipped_by("ruff check .")
@@ -119,5 +124,17 @@ def test_main_drops_disabled_finding_kinds():
         import subprocess
 
         subprocess.run(["git", "-C", d, "add", "."], check=True)
-        (repo / ppc.SKIP_FILE_NAME).write_text("*\n", encoding="utf-8")
+        skip_section(repo, "*\n")
         assert ppc.main(["--repo", d]) == 0
+
+
+def test_skip_section_survives_sync_and_cache_write():
+    with tempfile.TemporaryDirectory() as d:
+        repo = Path(d)
+        skip_section(repo, "ruff*\n")
+        ppc.sync_ignore_file(repo, ppc.merge_findings([secret("a.rb:1")]))
+        ppc.write_cache(repo, "k", {})
+        assert ppc.load_skip_rules(repo) == ["ruff*"]
+        ppc.sync_ignore_file(repo, [])
+        assert (repo / ppc.IGNORE_FILE_NAME).exists()
+        assert ppc.load_skip_rules(repo) == ["ruff*"]

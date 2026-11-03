@@ -143,13 +143,15 @@ PRE_PUSH_CHECK_SKIP=1 git push        # one-off
 
 Re-enable with `git config --unset pre-push-check.skip`. `git push --no-verify` also bypasses the hook.
 
-## Skipping Individual Items (`.pre-push-check`)
+## Skipping Individual Items
 
-To disable only some checks, create `.pre-push-check` at the target repository root. One glob
-pattern per line (case-insensitive); `#` starts a comment.
+Per-item skipping lives in the same file, `.pre-push-check-ignore.md` (no separate config file).
+Edit the fenced block under `## スキップ設定（項目ごとに無効化）`: one glob pattern per line,
+case-insensitive, `#` starts a comment. The section is created with commented examples the first
+time the file is written; if the file does not exist yet, run the tool once or create it with just
+that heading and block. Your edits are preserved on every rewrite.
 
 ```text
-# fork of a third-party project
 ruff*          # ruff format --check . / ruff check .
 shellcheck
 pytest
@@ -158,14 +160,14 @@ local-path     # finding kind
 
 A pattern matches any of:
 
-- Command check labels, as shown in the `Checks:` section (`ruff check .`, `shellcheck`, `pytest`, `gitleaks detect`, `bash -n *`, ...). Matching commands are not run.
+- Command check labels, as shown in `Checks:` (`ruff check .`, `shellcheck`, `pytest`, `gitleaks detect`, `bash -n *`, ...). Matching commands are not run.
 - Stack groups: `make`, `node`, `python`, `go`, `rust`, `java`, `dotnet`, `cpp`, `ruby`, `php`, `shell`, `powershell`.
 - Phase names, e.g. `scan push history for secrets`, `inspect CI configuration`.
-- Finding kinds, e.g. `secret`, `secret-history`, `debug`, `local-path`, `conflict`, `generated`, `large-file`, `history`, `author-email`. Matching findings are dropped from the report and the ignore file.
+- Finding kinds, e.g. `secret`, `secret-history`, `debug`, `local-path`, `conflict`, `generated`, `large-file`, `history`, `author-email`. Matching findings are dropped from the report.
 - `*` disables everything.
 
-Skipped items are listed as `skipped` in `Checks:`. The file is not gitignored automatically; for a
-fork you do not want to commit it, add it to `.git/info/exclude`.
+Skipped items are listed as `skipped` in `Checks:`. The file is gitignored automatically, so
+nothing extra lands in a fork.
 
 ## Requirements
 

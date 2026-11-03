@@ -23,7 +23,13 @@ HOOK_MARKER = "# managed-by: pre-push-check"
 DEFAULT_HOOK = "pre-push"
 
 IGNORE_FILE_NAME = ".pre-push-check-ignore.md"
-SKIP_FILE_NAME = ".pre-push-check"
+SKIP_SECTION_HEADING = "## スキップ設定（項目ごとに無効化）"
+SKIP_EXAMPLE_LINES = [
+    "# 1行1パターン（大文字小文字無視のglob）。例:",
+    "# ruff*",
+    "# shellcheck",
+    "# local-path",
+]
 LEGACY_CACHE_FILE_NAME = ".pre-push-check-cache.json"
 IGNORE_CACHE_START = "<!-- pre-push-check-cache"
 IGNORE_CACHE_END = "pre-push-check-cache -->"
@@ -310,6 +316,7 @@ def render_ignore_rows(rows: dict[str, tuple[bool, str, str, str, str, str]]) ->
 def render_ignore_table(
     rows: dict[str, tuple[bool, str, str, str, str, str]],
     cache: dict[str, object] | None = None,
+    skip_lines: list[str] | None = None,
 ) -> str:
     pending = {fp: row for fp, row in rows.items() if not row[0]}
     pending_blockers = {fp: row for fp, row in pending.items() if row[1] == "Blocker"}
@@ -323,6 +330,16 @@ def render_ignore_table(
         "以後その指摘は無視されます。",
         "このファイルは `.gitignore` に自動追加され、同じリポジトリの前回OKキャッシュも末尾に保存します。",
         "どちらもリポジトリ単位のローカル情報なので、同時に複数のリポジトリで実行しても共有されません。",
+        "",
+        SKIP_SECTION_HEADING,
+        "",
+        "fork など管理外のリポジトリで、特定のチェックだけ無効化したいときに下のブロックへ書きます"
+        "（コマンド名 / スタック名 / フェーズ名 / 検出種別。`*` で全部）。",
+        "一致したコマンドは実行されず、一致した検出は報告されません。",
+        "",
+        "```text",
+        *(skip_lines if skip_lines else SKIP_EXAMPLE_LINES),
+        "```",
         "",
         "## 未確認の指摘",
         "",
@@ -363,6 +380,7 @@ def sync_ignore_file(repo: Path, findings: list[Finding]) -> tuple[dict[str, boo
     existing_text = read_text_if_exists(path)
     existing_rows = parse_ignore_table(path)
     cache = parse_ignore_cache(existing_text)
+    skip_lines = parse_skip_section(existing_text)
     suppressible = [f for f in findings if is_suppressible(f)]
     current_fingerprints = {finding_fingerprint(f) for f in suppressible}
     rows = {fp: row for fp, row in existing_rows.items() if fp in current_fingerprints}
@@ -387,8 +405,8 @@ def sync_ignore_file(repo: Path, findings: list[Finding]) -> tuple[dict[str, boo
             )
             added += 1
     if added or removed or refreshed:
-        if rows or cache:
-            atomic_write_text(path, render_ignore_table(rows, cache))
+        if rows or cache or skip_rules_from_lines(skip_lines):
+            atomic_write_text(path, render_ignore_table(rows, cache, skip_lines))
         elif path.exists():
             path.unlink()
     ensure_gitignore_entry(repo)
@@ -415,12 +433,13 @@ def load_cache(repo: Path, cache_key: str) -> dict[str, dict[str, object]]:
 def write_cache(repo: Path, cache_key: str, checks: dict[str, dict[str, object]]) -> None:
     path = ignore_file_path(repo)
     rows = parse_ignore_table(path)
+    skip_lines = parse_skip_section(read_text_if_exists(path))
     cache = {
         "version": 1,
         "cache_key": cache_key,
         "checks": checks,
     }
-    atomic_write_text(path, render_ignore_table(rows, cache))
+    atomic_write_text(path, render_ignore_table(rows, cache, skip_lines))
     ensure_gitignore_entry(repo)
 
 
@@ -491,25 +510,47 @@ def print_progress(message: str) -> None:
     print(f"pre-push-check: {message}", file=sys.stderr, flush=True)
 
 
-def load_skip_rules(repo: Path) -> list[str]:
-    """Read per-item skip rules from `.pre-push-check` (one glob per line, `#` comments)."""
+def parse_skip_section(text: str) -> list[str]:
+    """Raw lines of the skip-settings section of the ignore file (fence markers excluded)."""
+    lines = text.splitlines()
     try:
-        text = (repo / SKIP_FILE_NAME).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+        start = lines.index(SKIP_SECTION_HEADING) + 1
+    except ValueError:
         return []
+    section: list[str] = []
+    in_fence = False
+    for line in lines[start:]:
+        if line.startswith("## "):
+            break
+        if line.strip().startswith("```"):
+            if in_fence:
+                break
+            in_fence = True
+            continue
+        if in_fence:
+            section.append(line)
+    return section
+
+
+def skip_rules_from_lines(lines: list[str]) -> list[str]:
     rules = []
-    for line in text.splitlines():
+    for line in lines:
         line = line.split("#", 1)[0].strip().lower()
         if line:
             rules.append(line)
     return rules
 
 
+def load_skip_rules(repo: Path) -> list[str]:
+    """Per-item skip rules from the skip-settings section of `.pre-push-check-ignore.md`."""
+    return skip_rules_from_lines(parse_skip_section(read_text_if_exists(ignore_file_path(repo))))
+
+
 def skip_if_disabled(report: Report, label: str, *aliases: str) -> bool:
     rule = report.skipped_by(label, *aliases)
     if rule is None:
         return False
-    report.checks.append(CheckRun(label, "skipped", f"disabled by {SKIP_FILE_NAME} ({rule})"))
+    report.checks.append(CheckRun(label, "skipped", f"disabled by {IGNORE_FILE_NAME} ({rule})"))
     return True
 
 
@@ -1562,7 +1603,7 @@ def main(argv: list[str]) -> int:
     dropped = [f for f in report.findings if report.skipped_by(f.kind)]
     if dropped:
         report.findings = [f for f in report.findings if not report.skipped_by(f.kind)]
-        print_progress(f"dropped {len(dropped)} finding(s) disabled by {SKIP_FILE_NAME}")
+        print_progress(f"dropped {len(dropped)} finding(s) disabled by {IGNORE_FILE_NAME}")
     report.findings = merge_findings(report.findings)
     lock = acquire_repo_lock(repo)
     try:
