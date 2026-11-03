@@ -89,3 +89,35 @@ def test_main_skips_without_writing_ignore_file():
         repo = _git_repo(d)
         assert ppc.main(["--repo", str(repo), "--skip"]) == 0
         assert not (repo / ppc.IGNORE_FILE_NAME).exists()
+
+
+def test_skip_file_rules_and_matching():
+    with tempfile.TemporaryDirectory() as d:
+        repo = Path(d)
+        (repo / ppc.SKIP_FILE_NAME).write_text("# fork\nRuff*  # lint\n\nshellcheck\nlocal-path\n", encoding="utf-8")
+        assert ppc.load_skip_rules(repo) == ["ruff*", "shellcheck", "local-path"]
+        report = ppc.Report(ppc.Context.__new__(ppc.Context), skip_rules=ppc.load_skip_rules(repo))
+        assert report.skipped_by("ruff check .")
+        assert report.skipped_by("ruff format --check .")
+        assert report.skipped_by("shellcheck")
+        assert report.skipped_by("pytest") is None
+
+
+def test_command_check_skipped_without_running():
+    with tempfile.TemporaryDirectory() as d:
+        repo = Path(d)
+        report = ppc.Report(ppc.Context.__new__(ppc.Context), skip_rules=["ruff*"])
+        ppc.add_command_check(report, "ruff check .", ["ruff", "check", "."], repo)
+        assert [(c.label, c.status) for c in report.checks] == [("ruff check .", "skipped")]
+        assert not report.findings
+
+
+def test_main_drops_disabled_finding_kinds():
+    with tempfile.TemporaryDirectory() as d:
+        repo = _git_repo(d)
+        (repo / "a.py").write_text("print('x')\nx = 'C:\\\\Users\\\\bob\\\\f'\n", encoding="utf-8")
+        import subprocess
+
+        subprocess.run(["git", "-C", d, "add", "."], check=True)
+        (repo / ppc.SKIP_FILE_NAME).write_text("*\n", encoding="utf-8")
+        assert ppc.main(["--repo", d]) == 0

@@ -23,6 +23,7 @@ HOOK_MARKER = "# managed-by: pre-push-check"
 DEFAULT_HOOK = "pre-push"
 
 IGNORE_FILE_NAME = ".pre-push-check-ignore.md"
+SKIP_FILE_NAME = ".pre-push-check"
 LEGACY_CACHE_FILE_NAME = ".pre-push-check-cache.json"
 IGNORE_CACHE_START = "<!-- pre-push-check-cache"
 IGNORE_CACHE_END = "pre-push-check-cache -->"
@@ -150,6 +151,14 @@ class Report:
     cache_key: str = ""
     check_cache: dict[str, dict[str, object]] = field(default_factory=dict)
     next_check_cache: dict[str, dict[str, object]] = field(default_factory=dict)
+    skip_rules: list[str] = field(default_factory=list)
+
+    def skipped_by(self, *names: str) -> str | None:
+        """Return the first skip rule matching any of the names (case-insensitive glob)."""
+        for rule in self.skip_rules:
+            if any(fnmatch.fnmatchcase(name.lower(), rule) for name in names):
+                return rule
+        return None
 
     @property
     def verdict(self) -> str:
@@ -482,6 +491,28 @@ def print_progress(message: str) -> None:
     print(f"pre-push-check: {message}", file=sys.stderr, flush=True)
 
 
+def load_skip_rules(repo: Path) -> list[str]:
+    """Read per-item skip rules from `.pre-push-check` (one glob per line, `#` comments)."""
+    try:
+        text = (repo / SKIP_FILE_NAME).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return []
+    rules = []
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip().lower()
+        if line:
+            rules.append(line)
+    return rules
+
+
+def skip_if_disabled(report: Report, label: str, *aliases: str) -> bool:
+    rule = report.skipped_by(label, *aliases)
+    if rule is None:
+        return False
+    report.checks.append(CheckRun(label, "skipped", f"disabled by {SKIP_FILE_NAME} ({rule})"))
+    return True
+
+
 def timed_call(label: str, action: Callable[[], T]) -> tuple[T, float]:
     print_progress(f"start {label}")
     started = time.perf_counter()
@@ -497,11 +528,15 @@ def timed_call(label: str, action: Callable[[], T]) -> tuple[T, float]:
 
 
 def add_phase_check(report: Report, label: str, action: Callable[[], None]) -> None:
+    if skip_if_disabled(report, f"phase: {label}", label):
+        return
     _, elapsed = timed_call(label, action)
     report.checks.append(CheckRun(f"phase: {label}", "ok", duration_seconds=elapsed))
 
 
 def add_cacheable_clean_phase_check(report: Report, label: str, action: Callable[[], None]) -> None:
+    if skip_if_disabled(report, f"phase: {label}", label):
+        return
     cache_key = cache_entry_key("phase", label)
     if cached_check_run(report, cache_key, f"phase: {label}"):
         return
@@ -668,6 +703,8 @@ def build_context(repo: Path) -> Context:
 
 
 def add_command_check(report: Report, label: str, command: list[str], cwd: Path, blocker: bool = True) -> None:
+    if skip_if_disabled(report, label, command[0]):
+        return
     key = tuple(command)
     if key in report.executed_commands:
         report.checks.append(CheckRun(label, "skipped", "same command already executed"))
@@ -740,6 +777,8 @@ def gitleaks_finding(leak: dict[str, object]) -> Finding:
 
 def add_gitleaks_check(report: Report) -> None:
     label = "gitleaks detect"
+    if skip_if_disabled(report, label, "gitleaks"):
+        return
     command = ["gitleaks", "detect", "--source", str(report.context.repo)]
     cache_key = cache_entry_key("command", label, command)
     if tuple(command) in report.executed_commands:
@@ -1373,25 +1412,31 @@ def run_declared_make_just_checks(report: Report) -> None:
 
 
 def run_stack_checks(report: Report) -> None:
-    run_declared_make_just_checks(report)
-    run_declared_node_checks(report)
-    run_python_checks(report)
-    run_go_checks(report)
-    run_rust_checks(report)
-    run_java_checks(report)
-    run_dotnet_checks(report)
-    run_cpp_checks(report)
-    run_ruby_checks(report)
-    run_php_checks(report)
-    run_shell_checks(report)
-    run_powershell_checks(report)
+    groups: list[tuple[str, Callable[[Report], None]]] = [
+        ("make", run_declared_make_just_checks),
+        ("node", run_declared_node_checks),
+        ("python", run_python_checks),
+        ("go", run_go_checks),
+        ("rust", run_rust_checks),
+        ("java", run_java_checks),
+        ("dotnet", run_dotnet_checks),
+        ("cpp", run_cpp_checks),
+        ("ruby", run_ruby_checks),
+        ("php", run_php_checks),
+        ("shell", run_shell_checks),
+        ("powershell", run_powershell_checks),
+    ]
+    for name, func in groups:
+        if skip_if_disabled(report, f"stack: {name}", name):
+            continue
+        func(report)
 
 
 def make_report(repo: Path) -> Report:
     context, elapsed = timed_call("build repository context", lambda: build_context(repo))
     cache_key, cache_elapsed = timed_call("compute cache fingerprint", lambda: repo_state_cache_key(repo))
     check_cache = load_cache(repo, cache_key)
-    report = Report(context, cache_key=cache_key, check_cache=check_cache)
+    report = Report(context, cache_key=cache_key, check_cache=check_cache, skip_rules=load_skip_rules(repo))
     report.checks.append(CheckRun("phase: build repository context", "ok", duration_seconds=elapsed))
     report.checks.append(CheckRun("phase: compute cache fingerprint", "ok", duration_seconds=cache_elapsed))
     add_phase_check(report, "inspect git metadata", lambda: scan_git_metadata(report))
@@ -1514,6 +1559,10 @@ def main(argv: list[str]) -> int:
         return 0
     print_progress(f"started checks for {repo}")
     report = make_report(repo)
+    dropped = [f for f in report.findings if report.skipped_by(f.kind)]
+    if dropped:
+        report.findings = [f for f in report.findings if not report.skipped_by(f.kind)]
+        print_progress(f"dropped {len(dropped)} finding(s) disabled by {SKIP_FILE_NAME}")
     report.findings = merge_findings(report.findings)
     lock = acquire_repo_lock(repo)
     try:
