@@ -11,7 +11,7 @@ Always-on checks:
 - Push range, branch, upstream, remotes, and working tree status
 - Secret-like values in tracked files
 - Secret-like changes in the commits being pushed, using `gitleaks` when available and a Git fallback otherwise
-  (`gitleaks` findings are rerun with `-v`, expanded into suppressible findings, and listed in `.pre-push-check-ignore.md`)
+  (`gitleaks` scans only the push range via `--log-opts`; its findings are expanded into suppressible findings and listed in `.pre-push-check-ignore.md`)
 - Commit author emails, WIP/fixup/squash subjects, and merge commits in the push range
 - Conflict markers
 - Clear debug remnants such as `console.log`, `debugger`, `fmt.Println`, `Write-Host`, `dbg!`, and `var_dump`
@@ -212,6 +212,18 @@ git config --global core.hooksPath /path/to/pre-push-check/hooks
 
 The generated `hooks/` directory is intentionally ignored because it contains an installation-specific absolute path.
 
+The hook passes the remote name (`--remote`) and the refs Git feeds on stdin, so the push range is
+computed against the remote actually being pushed to (for example a personal fork remote), not the
+branch's upstream. A new branch is checked from the commits not yet on any branch of that remote.
+Run `--install-global-hook` again after updating to regenerate a hook written by an older version.
+
+Because `core.hooksPath` is global, hook managers such as lefthook or husky that run `install` in
+some repository write their hooks into this directory, and those hooks then run in every repository
+(lefthook may even move this `pre-push` aside). Each run reports such files as a `global-hook`
+warning. Remove them, re-run `--install-global-hook`, and in a repository that needs its own hook
+manager, point Git back to a local hooks dir (`git config core.hooksPath .git/hooks`) and call
+`/path/to/pre-push-check/pre-push-check --repo . --remote "$1"` from that manager's `pre-push` command.
+
 ## Git Repository Setup
 
 Suggested repository name:
@@ -231,6 +243,9 @@ git commit -m "feat: add pre-push check tool"
 ## Exit Codes
 
 - `0`: no blocker found
-- `1`: at least one blocker found, or the path is not a Git repository
+- `1`: at least one blocker found, an internal error occurred, or the path is not a Git repository
 
-Warnings and notes are reported but do not block by themselves.
+Warnings and notes are reported but do not block by themselves. The last line on stderr always
+states the outcome: `no Blocker; this check does not stop the push`, or `PUSH BLOCKED by N
+Blocker(s)` followed by each blocker. If a push still fails after the first message, the cause lies
+outside this check (for example the remote connection or another hook).

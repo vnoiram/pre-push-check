@@ -165,3 +165,68 @@ def test_command_output_formats_and_fallback():
     assert fb1[0].kind == "command" and ppc.is_suppressible(fb1[0])
     assert ppc.finding_fingerprint(fb1[0]) == ppc.finding_fingerprint(fb2[0])
     assert ppc.finding_fingerprint(fb1[0]) != ppc.finding_fingerprint(other[0])
+
+
+def _git(repo: Path, *args: str) -> str:
+    import subprocess
+
+    return subprocess.run(["git", *args], cwd=repo, check=True, text=True, capture_output=True).stdout.strip()
+
+
+def _repo_with_commits(root: Path, count: int) -> list[str]:
+    _git(root, "init", "-q", "-b", "main")
+    shas = []
+    for i in range(count):
+        (root / "f.txt").write_text(str(i))
+        _git(root, "add", "f.txt")
+        _git(root, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", f"c{i}")
+        shas.append(_git(root, "rev-parse", "HEAD"))
+    return shas
+
+
+def test_parse_push_lines_drops_deletions():
+    zero = "0" * 40
+    text = f"refs/heads/a {'1' * 40} refs/heads/a {zero}\n(delete) {zero} refs/heads/b {'2' * 40}\n"
+    targets = ppc.parse_push_lines("fork", text)
+    assert [(t.remote, t.local_ref) for t in targets] == [("fork", "refs/heads/a")]
+
+
+def test_push_range_uses_remote_sha_from_hook():
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        shas = _repo_with_commits(repo, 3)
+        target = ppc.PushTarget("fork", "refs/heads/main", shas[2], "refs/heads/main", shas[0])
+        ctx = ppc.build_context(repo, target)
+        assert ctx.push_range == f"{shas[0]}..{shas[2]}"
+        assert ctx.commit_count == 2
+        assert ctx.upstream == "fork main"
+
+
+def test_push_range_for_new_branch_covers_unpushed_history():
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        shas = _repo_with_commits(repo, 3)
+        target = ppc.PushTarget("fork", "refs/heads/main", shas[2], "refs/heads/main", "0" * 40)
+        assert ppc.push_range_for(repo, target) == shas[2]
+        _git(repo, "update-ref", "refs/remotes/fork/old", shas[1])
+        assert ppc.push_range_for(repo, target) == f"{shas[1]}..{shas[2]}"
+
+
+def test_foreign_global_hooks_detects_unmanaged_hooks():
+    with tempfile.TemporaryDirectory() as tmp:
+        hooks = Path(tmp)
+        (hooks / "pre-push").write_text(f"#!/bin/sh\n{ppc.HOOK_MARKER}\n")
+        (hooks / "pre-commit").write_text("#!/bin/sh\nlefthook run pre-commit\n")
+        (hooks / "pre-push.old").write_text("#!/bin/sh\n")
+        for path in hooks.iterdir():
+            path.chmod(0o755)
+        assert ppc.foreign_global_hooks(hooks) == ["pre-commit"]
+
+
+def test_print_outcome_lists_blockers(capsys):
+    findings = [secret("a.rb:1"), ppc.Finding("Warning", "shellcheck", "x.sh:1", "w", "rec")]
+    assert ppc.print_outcome(findings) == 1
+    err = capsys.readouterr().err
+    assert "PUSH BLOCKED by 1 Blocker" in err and "[secret] a.rb:1" in err
+    assert ppc.print_outcome(findings[1:]) == 0
+    assert "does not stop the push" in capsys.readouterr().err

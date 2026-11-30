@@ -442,10 +442,10 @@ def write_cache(repo: Path, cache_key: str, checks: dict[str, dict[str, object]]
     ensure_gitignore_entry(repo)
 
 
-def repo_state_cache_key(repo: Path) -> str:
+def repo_state_cache_key(repo: Path, push_range: str) -> str:
     parts = [
         git_output(repo, ["rev-parse", "HEAD"]),
-        git_output(repo, ["rev-parse", "@{u}"]),
+        push_range,
         git_output(repo, ["status", "--porcelain=v1", "--untracked-files=all"]),
         git_output(repo, ["diff", "HEAD", "--binary"]),
     ]
@@ -720,13 +720,55 @@ def just_recipe_exists(repo: Path, target: str) -> bool:
     return bool(re.search(rf"^{re.escape(target)}(?:\s|:)", text, re.MULTILINE))
 
 
-def build_context(repo: Path) -> Context:
+ZERO_SHA = re.compile(r"^0+$")
+
+
+@dataclass
+class PushTarget:
+    """One `<local ref> <local sha> <remote ref> <remote sha>` line git feeds a pre-push hook."""
+
+    remote: str
+    local_ref: str
+    local_sha: str
+    remote_ref: str
+    remote_sha: str
+
+
+def parse_push_lines(remote: str, text: str) -> list[PushTarget]:
+    """Parse pre-push stdin, dropping branch deletions (nothing is uploaded for those)."""
+    targets = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) != 4 or ZERO_SHA.match(parts[1]):
+            continue
+        targets.append(PushTarget(remote, *parts))
+    return targets
+
+
+def push_range_for(repo: Path, target: PushTarget) -> str:
+    """Range of commits this push uploads to `target.remote`, as one `git log` argument."""
+    local = target.local_sha
+    if not ZERO_SHA.match(target.remote_sha) and git(repo, ["cat-file", "-e", f"{target.remote_sha}^{{commit}}"]).returncode == 0:
+        return f"{target.remote_sha}..{local}"
+    # New branch on the remote: everything not already on any of that remote's branches.
+    new = git_output(repo, ["rev-list", "--topo-order", "--reverse", local, "--not", f"--remotes={target.remote}"]).splitlines()
+    if not new:
+        return f"{local}..{local}"
+    parent = git(repo, ["rev-parse", "--verify", "-q", f"{new[0]}^"])
+    return f"{parent.stdout.strip()}..{local}" if parent.returncode == 0 else local
+
+
+def build_context(repo: Path, target: PushTarget | None = None) -> Context:
     branch = git_output(repo, ["rev-parse", "--abbrev-ref", "HEAD"]) or "unknown"
-    upstream_proc = git(repo, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
-    upstream = upstream_proc.stdout.strip() if upstream_proc.returncode == 0 else None
-    push_range = f"{upstream}..HEAD" if upstream else "HEAD"
+    if target:
+        upstream: str | None = f"{target.remote} {target.remote_ref.removeprefix('refs/heads/')}"
+        push_range = push_range_for(repo, target)
+    else:
+        upstream_proc = git(repo, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+        upstream = upstream_proc.stdout.strip() if upstream_proc.returncode == 0 else None
+        push_range = f"{upstream}..HEAD" if upstream else "HEAD"
     commit_count_text = git_output(repo, ["rev-list", "--count", push_range])
-    if upstream:
+    if ".." in push_range:
         changed_files_text = git_output(repo, ["diff", "--name-only", push_range])
     else:
         changed_files_text = git_output(repo, ["ls-files"])
@@ -877,7 +919,12 @@ def add_gitleaks_check(report: Report) -> None:
     label = "gitleaks detect"
     if skip_if_disabled(report, label, "gitleaks"):
         return
-    command = ["gitleaks", "detect", "--source", str(report.context.repo)]
+    if report.context.commit_count == 0:
+        report.checks.append(CheckRun(label, "skipped", "no commits in push range"))
+        return
+    # Only the commits being pushed: scanning the whole history of a large fork takes minutes and
+    # can outlive the remote connection git keeps open while the hook runs.
+    command = ["gitleaks", "detect", "--source", str(report.context.repo), f"--log-opts={report.context.push_range}"]
     cache_key = cache_entry_key("command", label, command)
     if tuple(command) in report.executed_commands:
         report.checks.append(CheckRun(label, "skipped", "same command already executed"))
@@ -902,25 +949,9 @@ def add_gitleaks_check(report: Report) -> None:
             cache_check_run(report, cache_key, check)
             return
 
-        verbose_command = [
-            "gitleaks",
-            "detect",
-            "-v",
-            "--no-color",
-            "--source",
-            str(report.context.repo),
-            "--report-format",
-            "json",
-            "--report-path",
-            str(report_path),
-        ]
-        verbose_proc, verbose_elapsed = timed_call(
-            "command: gitleaks detect -v",
-            lambda: run(verbose_command, report.context.repo),
-        )
-        detail = truncated(verbose_proc.stdout.strip() or proc.stdout.strip())
-        report.checks.append(CheckRun("gitleaks detect -v", "failed", detail, elapsed + verbose_elapsed))
         leaks = load_gitleaks_findings(report_path)
+        detail = f"leaks={len(leaks)}" if leaks else truncated(proc.stdout.strip())
+        report.checks.append(CheckRun(label, "failed", detail, elapsed))
         for leak in leaks:
             report.findings.append(gitleaks_finding(leak))
         if leaks:
@@ -1028,6 +1059,41 @@ def scan_git_metadata(report: Report) -> None:
                 Finding("Warning", "history", "git log", f"Unpolished commit subject: `{line}`.", "Squash or reword before publishing if unintended.")
             )
     report.checks.append(CheckRun("inspect git status and push range", "ok"))
+
+
+def foreign_global_hooks(hooks_dir: Path) -> list[str]:
+    """Hooks in our global hooks dir that we did not write (e.g. lefthook/husky installing into
+    core.hooksPath). They run in every repository, and one may replace our pre-push hook."""
+    if not hooks_dir.is_dir():
+        return []
+    names = []
+    for path in sorted(hooks_dir.iterdir()):
+        if path.is_file() and os.access(path, os.X_OK) and "." not in path.name:
+            if HOOK_MARKER not in read_text_if_exists(path):
+                names.append(path.name)
+    return names
+
+
+def scan_global_hooks(report: Report) -> None:
+    hooks_dir = TOOL_DIR / "hooks"
+    configured = git_output(report.context.repo, ["config", "--get", "core.hooksPath"])
+    if not configured or Path(configured).expanduser().resolve() != hooks_dir.resolve():
+        report.checks.append(CheckRun("inspect global hooks", "skipped", "core.hooksPath is not this tool's hooks dir"))
+        return
+    foreign = foreign_global_hooks(hooks_dir)
+    for name in foreign:
+        report.findings.append(
+            Finding(
+                "Warning",
+                "global-hook",
+                f"{hooks_dir.name}/{name}",
+                f"Global hooks dir contains a `{name}` hook not written by pre-push-check; it runs in every repository.",
+                "A hook manager (lefthook, husky, ...) probably installed into core.hooksPath. Remove it and "
+                "keep that tool per-repository (see README), then re-run `--install-global-hook`.",
+                name,
+            )
+        )
+    report.checks.append(CheckRun("inspect global hooks", "ok", f"foreign={len(foreign)}"))
 
 
 def scan_remote_publicity(report: Report) -> None:
@@ -1153,7 +1219,7 @@ def scan_local_paths(report: Report) -> None:
 
 def scan_history_file_shapes(report: Report) -> None:
     repo = report.context.repo
-    changed = git_output(repo, ["diff", "--name-only", report.context.push_range]) if report.context.upstream else "\n".join(tracked_files(repo))
+    changed = git_output(repo, ["diff", "--name-only", report.context.push_range]) if ".." in report.context.push_range else "\n".join(tracked_files(repo))
     generated = 0
     for name in changed.splitlines():
         if path_matches_any(name, GENERATED_PARTS) or name.endswith((".bak", ".orig", ".tmp", ".pyc")):
@@ -1530,14 +1596,15 @@ def run_stack_checks(report: Report) -> None:
         func(report)
 
 
-def make_report(repo: Path) -> Report:
-    context, elapsed = timed_call("build repository context", lambda: build_context(repo))
-    cache_key, cache_elapsed = timed_call("compute cache fingerprint", lambda: repo_state_cache_key(repo))
+def make_report(repo: Path, target: PushTarget | None = None) -> Report:
+    context, elapsed = timed_call("build repository context", lambda: build_context(repo, target))
+    cache_key, cache_elapsed = timed_call("compute cache fingerprint", lambda: repo_state_cache_key(repo, context.push_range))
     check_cache = load_cache(repo, cache_key)
     report = Report(context, cache_key=cache_key, check_cache=check_cache, skip_rules=load_skip_rules(repo))
     report.checks.append(CheckRun("phase: build repository context", "ok", duration_seconds=elapsed))
     report.checks.append(CheckRun("phase: compute cache fingerprint", "ok", duration_seconds=cache_elapsed))
     add_phase_check(report, "inspect git metadata", lambda: scan_git_metadata(report))
+    add_phase_check(report, "inspect global hooks", lambda: scan_global_hooks(report))
     add_phase_check(report, "inspect remotes", lambda: scan_remote_publicity(report))
     add_phase_check(report, "scan push history for secrets", lambda: scan_history(report))
     add_cacheable_clean_phase_check(report, "inspect history quality", lambda: scan_history_quality(report))
@@ -1608,7 +1675,7 @@ def install_global_hook() -> int:
         f"{HOOK_MARKER}\n"
         "set -eu\n"
         "repo=$(git rev-parse --show-toplevel 2>/dev/null || pwd)\n"
-        f"exec {shlex.quote(str(runner))} --repo \"$repo\"\n",
+        f"exec {shlex.quote(str(runner))} --repo \"$repo\" --remote \"${{1:-}}\"\n",
         encoding="utf-8",
     )
     hook.chmod(0o755)
@@ -1625,6 +1692,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--repo", type=Path, default=Path.cwd(), help="repository path; defaults to current directory")
     parser.add_argument("--install-global-hook", action="store_true", help="install this tool as the global pre-push hook")
     parser.add_argument("--skip", action="store_true", help="skip all checks for this run (exit 0)")
+    parser.add_argument(
+        "--remote",
+        default="",
+        help="remote being pushed to (pre-push hook mode); the pushed refs are then read from stdin",
+    )
     return parser.parse_args(argv)
 
 
@@ -1644,7 +1716,44 @@ def skip_reason(repo: Path, flag: bool, env: dict[str, str] | None = None) -> st
     return None
 
 
+def read_push_target(repo: Path, remote: str) -> tuple[PushTarget | None, bool]:
+    """In hook mode, return (target, nothing_to_push). Outside hook mode, (None, False)."""
+    if not remote or sys.stdin.isatty():
+        return None, False
+    targets = parse_push_lines(remote, sys.stdin.read())
+    if not targets:
+        return None, True
+    current = git_output(repo, ["symbolic-ref", "-q", "HEAD"])
+    return next((t for t in targets if t.local_ref == current), targets[0]), False
+
+
+def print_outcome(findings: list[Finding]) -> int:
+    """Say on stderr, as the last line, whether this hook stops the push and why."""
+    blockers = [f for f in findings if f.severity == "Blocker"]
+    if not blockers:
+        print("pre-push-check: no Blocker; this check does not stop the push (exit 0).", file=sys.stderr)
+        return 0
+    print(f"pre-push-check: PUSH BLOCKED by {len(blockers)} Blocker(s) (exit 1):", file=sys.stderr)
+    for finding in blockers[:20]:
+        print(f"  - [{finding.kind}] {finding.location}: {finding.message}", file=sys.stderr)
+    if len(blockers) > 20:
+        print(f"  ... and {len(blockers) - 20} more (see the table above)", file=sys.stderr)
+    print(f"  Fix them, or mark false positives `[x]` in {IGNORE_FILE_NAME}.", file=sys.stderr)
+    return 1
+
+
 def main(argv: list[str]) -> int:
+    try:
+        return run_main(argv)
+    except KeyboardInterrupt:
+        raise
+    except Exception as exc:  # an internal crash must not look like an unexplained push failure
+        print(f"pre-push-check: PUSH BLOCKED by an internal error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print("  Re-run with --skip (or PRE_PUSH_CHECK_SKIP=1) to bypass once.", file=sys.stderr)
+        return 1
+
+
+def run_main(argv: list[str]) -> int:
     started = time.perf_counter()
     args = parse_args(argv)
     if args.install_global_hook:
@@ -1655,8 +1764,12 @@ def main(argv: list[str]) -> int:
     if reason:
         print(f"pre-push-check: skipped for {repo} ({reason})", file=sys.stderr)
         return 0
+    target, nothing_to_push = read_push_target(repo, args.remote)
+    if nothing_to_push:
+        print("pre-push-check: only branch deletions in this push; nothing to check (exit 0).", file=sys.stderr)
+        return 0
     print_progress(f"started checks for {repo}")
-    report = make_report(repo)
+    report = make_report(repo, target)
     dropped = [f for f in report.findings if report.skipped_by(f.kind)]
     if dropped:
         report.findings = [f for f in report.findings if not report.skipped_by(f.kind)]
@@ -1681,7 +1794,7 @@ def main(argv: list[str]) -> int:
     finally:
         release_repo_lock(lock)
     print_progress(f"finished checks ({format_duration(time.perf_counter() - started)})")
-    return 1 if any(f.severity == "Blocker" for f in report.findings) else 0
+    return print_outcome(report.findings)
 
 
 if __name__ == "__main__":
