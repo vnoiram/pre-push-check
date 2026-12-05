@@ -230,3 +230,29 @@ def test_print_outcome_lists_blockers(capsys):
     assert "PUSH BLOCKED by 1 Blocker" in err and "[secret] a.rb:1" in err
     assert ppc.print_outcome(findings[1:]) == 0
     assert "does not stop the push" in capsys.readouterr().err
+
+
+def test_report_lists_blockers_first_with_counts(capsys):
+    ctx = ppc.Context(Path("."), "main", None, "HEAD", 1, 1, "", "")
+    report = ppc.Report(ctx)
+    report.findings = [
+        ppc.Finding("Note", "n", "a", "m", "r"),
+        ppc.Finding("Warning", "w", "b", "m", "r"),
+        ppc.Finding("Blocker", "b", "c", "m", "r"),
+    ]
+    ppc.print_report(report)
+    out = capsys.readouterr().out
+    assert out.splitlines()[1] == "Blocker 1 / Warning 1 / Note 1"
+    assert out.index("| Blocker |") < out.index("| Warning |") < out.index("| Note |")
+    assert "working tree: clean" in out
+
+
+def test_check_line_indents_multiline_output():
+    text = ppc.format_check_line(ppc.CheckRun("shellcheck", "failed", "a.sh:1: x\na.sh:2: y", 0.5))
+    assert text == "- failed [500ms]: shellcheck - a.sh:1: x\n    a.sh:2: y"
+
+
+def test_progress_without_terminal_keeps_every_line(capsys):
+    ppc.timed_call("step", lambda: None)
+    err = capsys.readouterr().err
+    assert "start step" in err and "done step" in err and "\x1b" not in err

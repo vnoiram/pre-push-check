@@ -477,7 +477,7 @@ def cached_check_run(report: Report, key: str, label: str) -> bool:
         detail = f"{detail}; previous duration={format_duration(float(previous_duration))}"
     report.checks.append(CheckRun(label, "cached-pass", detail))
     report.next_check_cache[key] = entry
-    print_progress(f"cached-pass {label}")
+    PROGRESS.status(f"cached-pass {label}")
     return True
 
 
@@ -505,8 +505,70 @@ def format_duration(seconds: float) -> str:
     return f"{int(minutes)}m{remainder:04.1f}s"
 
 
+SLOW_STEP_SECONDS = 1.0
+
+
+def color_enabled(stream) -> bool:
+    """ANSI styling only for an interactive terminal; honours NO_COLOR and TERM=dumb."""
+    if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
+        return False
+    return bool(getattr(stream, "isatty", lambda: False)())
+
+
+def style(text: str, code: str, stream) -> str:
+    return f"\x1b[{code}m{text}\x1b[0m" if color_enabled(stream) else text
+
+
+class Progress:
+    """Progress on stderr.
+
+    On a terminal, the step in progress is one self-overwriting line and only steps slower than
+    SLOW_STEP_SECONDS stay on screen, so a fast run does not bury the result. Elsewhere (logs, CI,
+    agents) every start/done line is kept so a stalled step can still be identified.
+    """
+
+    def __init__(self) -> None:
+        self.transient = False
+
+    @property
+    def live(self) -> bool:
+        return os.environ.get("TERM") != "dumb" and sys.stderr.isatty()
+
+    def clear(self) -> None:
+        if self.transient:
+            sys.stderr.write("\r\x1b[K")
+            sys.stderr.flush()
+            self.transient = False
+
+    def line(self, message: str) -> None:
+        self.clear()
+        print(f"pre-push-check: {message}", file=sys.stderr, flush=True)
+
+    def status(self, message: str) -> None:
+        if not self.live:
+            self.line(message)
+            return
+        self.clear()
+        width = shutil.get_terminal_size((80, 20)).columns
+        text = f"pre-push-check: {message} ..."
+        if len(text) >= width:
+            text = text[: max(width - 4, 10)] + "..."
+        sys.stderr.write(style(text, "2", sys.stderr))
+        sys.stderr.flush()
+        self.transient = True
+
+    def step_done(self, label: str, elapsed: float) -> None:
+        if self.live and elapsed < SLOW_STEP_SECONDS:
+            self.clear()
+            return
+        self.line(f"done {label} ({format_duration(elapsed)})")
+
+
+PROGRESS = Progress()
+
+
 def print_progress(message: str) -> None:
-    print(f"pre-push-check: {message}", file=sys.stderr, flush=True)
+    PROGRESS.line(message)
 
 
 def parse_skip_section(text: str) -> list[str]:
@@ -554,7 +616,7 @@ def skip_if_disabled(report: Report, label: str, *aliases: str) -> bool:
 
 
 def timed_call(label: str, action: Callable[[], T]) -> tuple[T, float]:
-    print_progress(f"start {label}")
+    PROGRESS.status(f"start {label}")
     started = time.perf_counter()
     try:
         result = action()
@@ -563,7 +625,7 @@ def timed_call(label: str, action: Callable[[], T]) -> tuple[T, float]:
         print_progress(f"failed {label} ({format_duration(elapsed)})")
         raise
     elapsed = time.perf_counter() - started
-    print_progress(f"done {label} ({format_duration(elapsed)})")
+    PROGRESS.step_done(label, elapsed)
     return result, elapsed
 
 
@@ -1618,6 +1680,38 @@ def make_report(repo: Path, target: PushTarget | None = None) -> Report:
     return report
 
 
+SEVERITY_ORDER = ("Blocker", "Warning", "Note")
+
+
+def severity_rank(severity: str) -> int:
+    return SEVERITY_ORDER.index(severity) if severity in SEVERITY_ORDER else len(SEVERITY_ORDER)
+
+
+def sorted_by_severity(findings: list[Finding]) -> list[Finding]:
+    """Most severe first; detection order is kept within a severity."""
+    return sorted(findings, key=lambda f: severity_rank(f.severity))
+
+
+def worst_severity(findings: list[Finding]) -> str | None:
+    return min((f.severity for f in findings), key=severity_rank, default=None)
+
+
+def severity_summary(findings: list[Finding], suppressed: int = 0) -> str:
+    counts = [f"{name} {sum(f.severity == name for f in findings)}" for name in SEVERITY_ORDER]
+    text = " / ".join(counts)
+    return f"{text} (suppressed {suppressed})" if suppressed else text
+
+
+def format_check_line(check: CheckRun) -> str:
+    """One `Checks:` entry; multi-line command output is indented so the list stays readable."""
+    duration = f" [{format_duration(check.duration_seconds)}]" if check.duration_seconds is not None else ""
+    first, *rest = check.detail.splitlines() or [""]
+    suffix = f" - {first}" if first else ""
+    lines = [f"- {check.status}{duration}: {check.label}{suffix}"]
+    lines.extend(f"    {line}" for line in rest)
+    return "\n".join(lines)
+
+
 def print_report(
     report: Report,
     suppressed: list[Finding] | None = None,
@@ -1625,7 +1719,9 @@ def print_report(
     removed: int = 0,
 ) -> None:
     ctx = report.context
-    print(report.verdict)
+    verdict_color = {"Blocker": "1;31", "Warning": "1;33"}.get(worst_severity(report.findings), "1;32")
+    print(style(report.verdict, verdict_color, sys.stdout))
+    print(severity_summary(report.findings, len(suppressed or [])))
     print()
     print(f"repo: {ctx.repo}")
     print(f"branch: {ctx.branch}")
@@ -1633,13 +1729,12 @@ def print_report(
     print(f"push range: {ctx.push_range}")
     print(f"commits: {ctx.commit_count}")
     print(f"changed files in range: {ctx.changed_files}")
-    if ctx.status:
-        print("working tree: dirty")
+    print(f"working tree: {'dirty' if ctx.status else 'clean'}")
     print()
     if report.findings:
         print("| Severity | Kind | Location | Detail | Matched | Recommendation |")
         print("|---|---|---|---|---|---|")
-        for finding in report.findings:
+        for finding in sorted_by_severity(report.findings):
             print(
                 f"| {escape_table_cell(finding.severity)} | {escape_table_cell(finding.kind)} | `{escape_table_cell(finding.location)}` | "
                 f"{escape_table_cell(finding.message)} | {escape_table_cell(finding.marked or finding.detail)} | {escape_table_cell(finding.recommendation)} |"
@@ -1649,9 +1744,7 @@ def print_report(
     print()
     print("Checks:")
     for check in report.checks:
-        duration = f" [{format_duration(check.duration_seconds)}]" if check.duration_seconds is not None else ""
-        suffix = f" - {check.detail}" if check.detail else ""
-        print(f"- {check.status}{duration}: {check.label}{suffix}")
+        print(format_check_line(check))
     print()
     if added:
         print(
@@ -1662,7 +1755,11 @@ def print_report(
         print(f"note: {removed} resolved finding(s) removed from {IGNORE_FILE_NAME} (no longer detected).")
     if suppressed:
         print(f"suppressed as false positive ({IGNORE_FILE_NAME}): {len(suppressed)}")
+    if added or removed or suppressed:
+        print(f"ignore file: {ignore_file_path(ctx.repo)}")
     print()
+    # The outcome on stderr must come after the report even when stdout is a pipe.
+    sys.stdout.flush()
 
 
 def install_global_hook() -> int:
@@ -1688,7 +1785,26 @@ def install_global_hook() -> int:
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run a push preflight check for one Git repository.")
+    parser = argparse.ArgumentParser(
+        prog="pre-push-check",
+        description="Run a push preflight check for one Git repository (report-only).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "exit status:\n"
+            "  0  no Blocker (Warnings and Notes do not stop the push)\n"
+            "  1  at least one Blocker, an internal error, or not a Git repository\n"
+            "\n"
+            f"false positives and per-item skips: edit {IGNORE_FILE_NAME} in the repository root\n"
+            "  mark a row [x] to suppress it; list globs under the skip-settings heading\n"
+            "\n"
+            "skipping all checks:\n"
+            "  git config pre-push-check.skip true   per repository (forks)\n"
+            "  PRE_PUSH_CHECK_SKIP=1 git push        once\n"
+            "\n"
+            "environment:\n"
+            "  NO_COLOR  disable colored output"
+        ),
+    )
     parser.add_argument("--repo", type=Path, default=Path.cwd(), help="repository path; defaults to current directory")
     parser.add_argument("--install-global-hook", action="store_true", help="install this tool as the global pre-push hook")
     parser.add_argument("--skip", action="store_true", help="skip all checks for this run (exit 0)")
@@ -1727,18 +1843,20 @@ def read_push_target(repo: Path, remote: str) -> tuple[PushTarget | None, bool]:
     return next((t for t in targets if t.local_ref == current), targets[0]), False
 
 
-def print_outcome(findings: list[Finding]) -> int:
+def print_outcome(findings: list[Finding], ignore_file: Path | None = None) -> int:
     """Say on stderr, as the last line, whether this hook stops the push and why."""
     blockers = [f for f in findings if f.severity == "Blocker"]
     if not blockers:
-        print("pre-push-check: no Blocker; this check does not stop the push (exit 0).", file=sys.stderr)
+        message = "no Blocker; this check does not stop the push (exit 0)."
+        print(f"pre-push-check: {style(message, '32', sys.stderr)}", file=sys.stderr)
         return 0
-    print(f"pre-push-check: PUSH BLOCKED by {len(blockers)} Blocker(s) (exit 1):", file=sys.stderr)
+    message = f"PUSH BLOCKED by {len(blockers)} Blocker(s) (exit 1):"
+    print(f"pre-push-check: {style(message, '1;31', sys.stderr)}", file=sys.stderr)
     for finding in blockers[:20]:
         print(f"  - [{finding.kind}] {finding.location}: {finding.message}", file=sys.stderr)
     if len(blockers) > 20:
         print(f"  ... and {len(blockers) - 20} more (see the table above)", file=sys.stderr)
-    print(f"  Fix them, or mark false positives `[x]` in {IGNORE_FILE_NAME}.", file=sys.stderr)
+    print(f"  Fix them, or mark false positives `[x]` in {ignore_file or IGNORE_FILE_NAME}.", file=sys.stderr)
     return 1
 
 
@@ -1749,7 +1867,7 @@ def main(argv: list[str]) -> int:
         raise
     except Exception as exc:  # an internal crash must not look like an unexplained push failure
         print(f"pre-push-check: PUSH BLOCKED by an internal error: {type(exc).__name__}: {exc}", file=sys.stderr)
-        print("  Re-run with --skip (or PRE_PUSH_CHECK_SKIP=1) to bypass once.", file=sys.stderr)
+        print("  To bypass once: PRE_PUSH_CHECK_SKIP=1 git push  (direct run: --skip)", file=sys.stderr)
         return 1
 
 
@@ -1794,7 +1912,7 @@ def run_main(argv: list[str]) -> int:
     finally:
         release_repo_lock(lock)
     print_progress(f"finished checks ({format_duration(time.perf_counter() - started)})")
-    return print_outcome(report.findings)
+    return print_outcome(report.findings, ignore_file_path(repo))
 
 
 if __name__ == "__main__":

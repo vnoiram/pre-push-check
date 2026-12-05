@@ -50,6 +50,14 @@ pre-push-check: start command: pytest
 pre-push-check: done command: pytest (42.3s)
 ```
 
+On an interactive terminal the step in progress is shown as a single self-overwriting line, and
+only steps that take a second or longer stay on screen, so a fast run does not bury the result.
+When stderr is not a terminal (logs, CI, agents), every `start`/`done` line is kept as above.
+Colors are used only on a terminal and are disabled by `NO_COLOR` or `TERM=dumb`.
+
+The report starts with the verdict and a per-severity count (`Blocker 1 / Warning 2 / Note 0`),
+and the findings table is ordered Blocker, Warning, then Note.
+
 The final `Checks:` section also includes elapsed time for measured phases and external commands,
 making it easier to identify whether file scans, history inspection, CI adoption, or stack-specific
 commands are responsible for slow runs.
