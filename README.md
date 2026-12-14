@@ -26,16 +26,24 @@ Stack-specific checks are run only when the repository declares the matching sta
 
 - Make/just: declared `lint`, `typecheck`, `check`, `build`, and `test` targets or recipes
 - Node.js/npm/pnpm/yarn/bun: declared `lint`, `typecheck`, `check`, `build`, and `test` scripts, plus lockfile presence
+- Deno: `deno fmt --check`, `deno lint`, and `deno test` for `deno.json` or `deno.jsonc` projects. Checks allow empty file sets.
 - Python: `ruff format --check .`, `ruff check .`, `pytest`
 - Go: `gofmt -l`, `go vet ./...`, `go test ./...`
 - Rust: `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`
 - Java/JVM: Gradle or Maven wrapper first, then installed `gradle` or `mvn`
-- .NET: `dotnet build -warnaserror`, `dotnet test`
+- .NET (C#, F#, Visual Basic): `dotnet build -warnaserror` and `dotnet test` for projects and `.sln` / `.slnx` solutions
 - C/C++: declared Makefile targets and configured CMake build directories
 - Ruby: `ruby -c` and optional `bundle exec rspec`
 - PHP: `php -l` and `composer validate --strict`
 - Shell: `bash -n` and optional `shellcheck`
 - PowerShell: parser validation with `pwsh` or `powershell`
+- SwiftPM: `swift test` when `Tests/` contains Swift sources, otherwise `swift build`
+- Dart/Flutter: `dart analyze` or `flutter analyze --no-pub`, plus tests when `test/` contains `*_test.dart`. Flutter is detected by a block-style `sdk: flutter` dependency or a top-level `flutter:` block in `pubspec.yaml`.
+- Scala/sbt: `sbt test` for `build.sbt` projects
+- Elixir/Mix: `mix test` and, when `.formatter.exs` is present, `mix format --check-formatted`
+
+Deno, SwiftPM, Dart/Flutter, sbt, and Mix are detected from manifests at the repository root.
+For .NET, the root takes precedence when it contains a tracked project or solution. Within the selected location, solutions take precedence over individual projects.
 
 Skipped checks are listed with the reason. Missing tools are not installed automatically.
 
@@ -172,7 +180,7 @@ local-path     # finding kind
 A pattern matches any of:
 
 - Command check labels, as shown in `Checks:` (`ruff check .`, `shellcheck`, `pytest`, `gitleaks detect`, `bash -n *`, ...). Matching commands are not run.
-- Stack groups: `make`, `node`, `python`, `go`, `rust`, `java`, `dotnet`, `cpp`, `ruby`, `php`, `shell`, `powershell`.
+- Stack groups: `make`, `node`, `deno`, `python`, `go`, `rust`, `java`, `dotnet`, `cpp`, `ruby`, `php`, `shell`, `powershell`, `swift`, `dart` (including Flutter), `scala`, `elixir`.
 - Phase names, e.g. `scan push history for secrets`, `inspect CI configuration`.
 - Finding kinds, e.g. `secret`, `secret-history`, `debug`, `local-path`, `conflict`, `generated`, `large-file`, `history`, `author-email`. Matching findings are dropped from the report.
 - `*` disables everything.
@@ -188,7 +196,7 @@ Required:
 - Git
 - POSIX shell for the `pre-push-check` wrapper
 
-Optional tools are detected at runtime: `gitleaks`, `gh`, Node package managers, `ruff`, `pytest`, Go, Cargo, Java build tools, .NET, Make, CMake, Ruby, PHP, ShellCheck, and PowerShell. For `pytest`, a repository-local `.venv` or `venv` is used before the system command when available.
+Optional tools are detected at runtime: `gitleaks`, `gh`, Node package managers, Deno, `ruff`, `pytest`, Go, Cargo, Java build tools, .NET, Make, CMake, Ruby, PHP, ShellCheck, PowerShell, Swift, Dart, Flutter, sbt, and Mix. For `pytest`, a repository-local `.venv` or `venv` is used before the system command when available.
 
 The Python implementation uses only the standard library.
 

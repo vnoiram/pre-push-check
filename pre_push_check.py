@@ -107,6 +107,8 @@ GITIGNORE_PATTERNS = {
     "obj/",
 }
 DECLARED_COMMAND_TARGETS = ("lint", "typecheck", "check", "build", "test")
+DOTNET_SOLUTION_EXTENSIONS = {".sln", ".slnx"}
+DOTNET_PROJECT_EXTENSIONS = {".csproj", ".fsproj", ".vbproj"} | DOTNET_SOLUTION_EXTENSIONS
 SHELL_EXTENSIONS = {".sh", ".bash", ".zsh"}
 POWERSHELL_EXTENSIONS = {".ps1", ".psm1", ".psd1"}
 T = TypeVar("T")
@@ -1244,7 +1246,7 @@ def scan_gitignore_coverage(report: Report) -> None:
         expected -= {"__pycache__/"}
     if not (repo / "Cargo.toml").exists():
         expected -= {"target/"}
-    if not has_suffix(repo, {".csproj", ".sln"}):
+    if not has_suffix(repo, DOTNET_PROJECT_EXTENSIONS):
         expected -= {"bin/", "obj/"}
     missing = sorted(pattern for pattern in expected if pattern not in ignored)
     if missing:
@@ -1540,13 +1542,28 @@ def run_java_checks(report: Report) -> None:
 
 def run_dotnet_checks(report: Report) -> None:
     repo = report.context.repo
-    if not has_suffix(repo, {".csproj", ".sln"}):
+    projects = [
+        Path(name) for name in tracked_files(repo)
+        if Path(name).suffix in DOTNET_PROJECT_EXTENSIONS and (repo / name).is_file()
+    ]
+    if not projects:
         return
     if not command_exists("dotnet"):
         add_skipped(report, ".NET checks", "dotnet is not installed")
         return
-    add_command_check(report, "dotnet build -warnaserror", ["dotnet", "build", "-warnaserror"], repo)
-    add_command_check(report, "dotnet test", ["dotnet", "test"], repo)
+    root_projects = [path for path in projects if path.parent == Path(".")]
+    candidates = root_projects or projects
+    solutions = [path for path in candidates if path.suffix in DOTNET_SOLUTION_EXTENSIONS]
+    # Keep the usual root commands for an unambiguous project. Pass explicit paths for
+    # nested projects or when the CLI would have to choose between several root files.
+    targets = (
+        [[]] if len(root_projects) == 1
+        else [[f"./{path.as_posix()}"] for path in solutions or candidates]
+    )
+    for target in targets:
+        for subcommand, options in (("build", ["-warnaserror"]), ("test", [])):
+            command = ["dotnet", subcommand, *target, *options]
+            add_command_check(report, " ".join(command), command, repo)
 
 
 def run_cpp_checks(report: Report) -> None:
@@ -1617,6 +1634,79 @@ def run_powershell_checks(report: Report) -> None:
         add_command_check(report, f"PowerShell parse {name}", [pwsh, "-NoProfile", "-Command", command, name], repo)
 
 
+def run_deno_checks(report: Report) -> None:
+    repo = report.context.repo
+    if not any((repo / name).is_file() for name in ("deno.json", "deno.jsonc")):
+        return
+    if not command_exists("deno"):
+        add_skipped(report, "Deno checks", "deno is not installed")
+        return
+    add_command_check(report, "deno fmt --check", ["deno", "fmt", "--check", "--permit-no-files"], repo)
+    add_command_check(report, "deno lint", ["deno", "lint", "--permit-no-files"], repo)
+    add_command_check(report, "deno test", ["deno", "test", "--permit-no-files"], repo)
+
+
+def run_swift_checks(report: Report) -> None:
+    repo = report.context.repo
+    if not (repo / "Package.swift").is_file():
+        return
+    if not command_exists("swift"):
+        add_skipped(report, "SwiftPM checks", "swift is not installed")
+        return
+    if any((repo / "Tests").rglob("*.swift")):
+        add_command_check(report, "swift test", ["swift", "test"], repo)
+    else:
+        add_command_check(report, "swift build", ["swift", "build"], repo)
+
+
+FLUTTER_SDK_PATTERN = re.compile(
+    r"""^ +(?:"sdk"|'sdk'|sdk):[ 	]+(?:"flutter"|'flutter'|flutter)[ 	]*(?:#.*)?$""",
+    re.MULTILINE,
+)
+
+
+def run_dart_checks(report: Report) -> None:
+    repo = report.context.repo
+    pubspec = repo / "pubspec.yaml"
+    if not pubspec.is_file():
+        return
+    # Recognize the conventional block-style SDK dependency and Flutter's top-level section.
+    manifest = read_text_if_exists(pubspec)
+    flutter = FLUTTER_SDK_PATTERN.search(manifest) or re.search(
+        r"^flutter:[ 	]*(?:#.*)?$", manifest, re.MULTILINE
+    )
+    tool = "flutter" if flutter else "dart"
+    if not command_exists(tool):
+        add_skipped(report, f"{tool} checks", f"{tool} is not installed")
+        return
+    options = ["--no-pub"] if flutter else []
+    add_command_check(report, f"{tool} analyze", [tool, "analyze", *options], repo)
+    if any((repo / "test").rglob("*_test.dart")):
+        add_command_check(report, f"{tool} test", [tool, "test", *options], repo)
+
+
+def run_scala_checks(report: Report) -> None:
+    repo = report.context.repo
+    if not (repo / "build.sbt").is_file():
+        return
+    if not command_exists("sbt"):
+        add_skipped(report, "sbt checks", "sbt is not installed")
+        return
+    add_command_check(report, "sbt test", ["sbt", "test"], repo)
+
+
+def run_elixir_checks(report: Report) -> None:
+    repo = report.context.repo
+    if not (repo / "mix.exs").is_file():
+        return
+    if not command_exists("mix"):
+        add_skipped(report, "Mix checks", "mix is not installed")
+        return
+    if (repo / ".formatter.exs").is_file():
+        add_command_check(report, "mix format --check-formatted", ["mix", "format", "--check-formatted"], repo)
+    add_command_check(report, "mix test", ["mix", "test"], repo)
+
+
 def run_declared_make_just_checks(report: Report) -> None:
     repo = report.context.repo
     if command_exists("just") and ((repo / "justfile").exists() or (repo / "Justfile").exists()):
@@ -1641,6 +1731,7 @@ def run_stack_checks(report: Report) -> None:
     groups: list[tuple[str, Callable[[Report], None]]] = [
         ("make", run_declared_make_just_checks),
         ("node", run_declared_node_checks),
+        ("deno", run_deno_checks),
         ("python", run_python_checks),
         ("go", run_go_checks),
         ("rust", run_rust_checks),
@@ -1651,6 +1742,10 @@ def run_stack_checks(report: Report) -> None:
         ("php", run_php_checks),
         ("shell", run_shell_checks),
         ("powershell", run_powershell_checks),
+        ("swift", run_swift_checks),
+        ("dart", run_dart_checks),
+        ("scala", run_scala_checks),
+        ("elixir", run_elixir_checks),
     ]
     for name, func in groups:
         if skip_if_disabled(report, f"stack: {name}", name):
