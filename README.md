@@ -26,7 +26,7 @@ Stack-specific checks are run only when the repository declares the matching sta
 
 - Make/just: declared `lint`, `typecheck`, `check`, `build`, and `test` targets or recipes
 - Node.js/npm/pnpm/yarn/bun: declared `lint`, `typecheck`, `check`, `build`, and `test` scripts, plus lockfile presence
-- Deno: `deno fmt --check`, `deno lint`, and `deno test` for `deno.json` or `deno.jsonc` projects. Checks allow empty file sets.
+- Deno: `deno fmt --check`, `deno lint`, and `deno test --frozen` for `deno.json` or `deno.jsonc` projects. Checks allow empty file sets. If `deno.lock` is the only recognized JavaScript lockfile, declared `package.json` scripts run with `deno task --frozen`.
 - Python: `ruff format --check .`, `ruff check .`, `pytest`
 - Go: `gofmt -l`, `go vet ./...`, `go test ./...`
 - Rust: `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`

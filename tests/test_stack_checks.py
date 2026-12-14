@@ -14,7 +14,7 @@ STACK_CASES = [
         [
             ("deno", "fmt", "--check", "--permit-no-files"),
             ("deno", "lint", "--permit-no-files"),
-            ("deno", "test", "--permit-no-files"),
+            ("deno", "test", "--permit-no-files", "--frozen"),
         ],
     ),
     ("swift", {"Package.swift": ""}, [("swift", "build")]),
@@ -127,7 +127,10 @@ def test_stack_checks(stack_repo, monkeypatch, group, files, commands):
 def test_dotnet_project_types(stack_repo, monkeypatch, name):
     (stack_repo / name).touch()
     report, commands = run_stack(stack_repo, monkeypatch, {"dotnet"})
-    assert commands == [("dotnet", "build", "-warnaserror"), ("dotnet", "test")]
+    assert commands == [
+        ("dotnet", "build", f"./{name}", "-warnaserror"),
+        ("dotnet", "test", f"./{name}"),
+    ]
     assert [check.status for check in report.checks] == ["ok", "ok"]
 
 
@@ -170,4 +173,34 @@ def test_dotnet_selects_root_solution_when_multiple_root_files_exist(
     assert commands == [
         ("dotnet", "build", "./App.slnx", "-warnaserror"),
         ("dotnet", "test", "./App.slnx"),
+    ]
+
+
+@pytest.mark.parametrize("npm_lockfile", [False, True])
+def test_declared_scripts_choose_manager_from_lockfile(
+    stack_repo, monkeypatch, npm_lockfile
+):
+    (stack_repo / "package.json").write_text('{"scripts":{"build":"echo build"}}')
+    (stack_repo / "deno.lock").touch()
+    if npm_lockfile:
+        (stack_repo / "package-lock.json").touch()
+    report, commands = run_stack(stack_repo, monkeypatch, {"npm", "deno"})
+    assert commands == (
+        [("npm", "run", "build")]
+        if npm_lockfile
+        else [("deno", "task", "--frozen", "build")]
+    )
+    assert all(check.status == "ok" for check in report.checks)
+    assert report.findings == []
+
+
+def test_dotnet_explicit_target_keeps_single_root_skip_labels(stack_repo, monkeypatch):
+    (stack_repo / "App.fsproj").touch()
+    report, commands = run_stack(
+        stack_repo, monkeypatch, {"dotnet"}, skip_rules=["dotnet test"]
+    )
+    assert commands == [("dotnet", "build", "./App.fsproj", "-warnaserror")]
+    assert [(check.label, check.status) for check in report.checks] == [
+        ("dotnet build -warnaserror", "ok"),
+        ("dotnet test", "skipped"),
     ]

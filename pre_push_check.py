@@ -107,6 +107,7 @@ GITIGNORE_PATTERNS = {
     "obj/",
 }
 DECLARED_COMMAND_TARGETS = ("lint", "typecheck", "check", "build", "test")
+NODE_LOCKFILES = ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb")
 DOTNET_SOLUTION_EXTENSIONS = {".sln", ".slnx"}
 DOTNET_PROJECT_EXTENSIONS = {".csproj", ".fsproj", ".vbproj"} | DOTNET_SOLUTION_EXTENSIONS
 SHELL_EXTENSIONS = {".sh", ".bash", ".zsh"}
@@ -1338,14 +1339,19 @@ def run_declared_node_checks(report: Report) -> None:
     scripts = package_json_scripts(repo)
     if not scripts:
         return
-    binary, runner = node_runner(repo)
+    lockfiles = [name for name in NODE_LOCKFILES if (repo / name).is_file()]
+    if not lockfiles and (repo / "deno.lock").is_file():
+        binary, runner = "deno", ["deno", "task", "--frozen"]
+        lockfiles.append("deno.lock")
+    else:
+        binary, runner = node_runner(repo)
     if not command_exists(binary):
         add_skipped(report, f"{binary} scripts", f"{binary} is not installed")
         return
     for name in DECLARED_COMMAND_TARGETS:
         if name in scripts:
-            add_command_check(report, f"{binary} run {name}", [*runner, name], repo)
-    lockfiles = [name for name in ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb") if (repo / name).exists()]
+            label = f"deno task {name}" if binary == "deno" else f"{binary} run {name}"
+            add_command_check(report, label, [*runner, name], repo)
     if lockfiles:
         report.checks.append(CheckRun("inspect Node lockfile", "ok", ", ".join(lockfiles)))
     else:
@@ -1554,16 +1560,16 @@ def run_dotnet_checks(report: Report) -> None:
     root_projects = [path for path in projects if path.parent == Path(".")]
     candidates = root_projects or projects
     solutions = [path for path in candidates if path.suffix in DOTNET_SOLUTION_EXTENSIONS]
-    # Keep the usual root commands for an unambiguous project. Pass explicit paths for
-    # nested projects or when the CLI would have to choose between several root files.
-    targets = (
-        [[]] if len(root_projects) == 1
-        else [[f"./{path.as_posix()}"] for path in solutions or candidates]
-    )
-    for target in targets:
+    for path in solutions or candidates:
+        target = f"./{path.as_posix()}"
         for subcommand, options in (("build", ["-warnaserror"]), ("test", [])):
-            command = ["dotnet", subcommand, *target, *options]
-            add_command_check(report, " ".join(command), command, repo)
+            args = [subcommand, target, *options]
+            if len(root_projects) == 1:
+                # Existing skip rules use the original labels for a single root project.
+                label = " ".join(["dotnet", subcommand, *options])
+            else:
+                label = " ".join(["dotnet", *args])
+            add_command_check(report, label, ["dotnet", *args], repo)
 
 
 def run_cpp_checks(report: Report) -> None:
@@ -1643,7 +1649,7 @@ def run_deno_checks(report: Report) -> None:
         return
     add_command_check(report, "deno fmt --check", ["deno", "fmt", "--check", "--permit-no-files"], repo)
     add_command_check(report, "deno lint", ["deno", "lint", "--permit-no-files"], repo)
-    add_command_check(report, "deno test", ["deno", "test", "--permit-no-files"], repo)
+    add_command_check(report, "deno test", ["deno", "test", "--permit-no-files", "--frozen"], repo)
 
 
 def run_swift_checks(report: Report) -> None:
